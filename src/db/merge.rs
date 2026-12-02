@@ -15,8 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     db::{
-        Attachment, AttachmentId, CustomIconId, Entry, EntryId, Group, GroupId, GroupRef, History,
-        MoveGroupError, Times,
+        Attachment, AttachmentId, CustomIconId, Entry, EntryId, Group, GroupId, History, MoveGroupError, Times,
     },
     Database,
 };
@@ -117,20 +116,15 @@ impl Database {
     }
 }
 
-/// Get the last update time (modification or location change) of a group, considering its entries and subgroups.
-fn get_last_update(group: GroupRef<'_>) -> Option<NaiveDateTime> {
-    let last_update = group.times.last_modification.or(group.times.location_changed);
-
-    group
-        .entries()
-        .filter_map(|e| e.times.last_modification.or(e.times.location_changed))
-        .chain(
-            group
-                .groups()
-                .filter_map(|g| g.times.last_modification.or(g.times.location_changed)),
-        )
-        .chain(last_update)
-        .max()
+/// Whether an object deleted at `deletion_time` was changed afterwards, at `update_time`.
+fn updated_after_deletion(deletion_time: Option<NaiveDateTime>, update_time: Option<NaiveDateTime>) -> bool {
+    match (deletion_time, update_time) {
+        (Some(deletion_time), Some(update_time)) => update_time > deletion_time,
+        // a blank deletion time is probably older than a concrete update time
+        (None, Some(_)) => true,
+        // a blank update time is older than any deletion
+        (_, None) => false,
+    }
 }
 
 /// Merge groups from `source` into `dest`, appending to a log of the merge process.
@@ -140,43 +134,18 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
     let dest_groups = dest_db.groups.keys().cloned().collect::<HashSet<_>>();
     let source_groups = source_db.groups.keys().cloned().collect::<HashSet<_>>();
 
-    // Handle groups that exist only in source and might need to be added.
-    let mut groups_to_add = HashSet::new();
-    for &id in source_groups.difference(&dest_groups) {
-        #[allow(clippy::unwrap_used)] // id is guaranteed to exist
-        let source = source_db.group(id).unwrap();
+    // A group deleted on one side stays if it was changed on the other side after the deletion,
+    // or if anything ends up in it: an entry or group that was changed, moved there or added
+    // after the deletion, or one the side that deleted the group never had. That is only known
+    // once everything else was merged, so these groups are all there until then, and
+    // `remove_deleted_groups` takes out the ones that are to go.
 
-        // was the group deleted in dest?
-        if let Some(deletion_time) = dest_db.deleted_objects.get(&id.uuid()) {
-            // get the last modification time of the group in source.
-            let source_last_update = get_last_update(source);
-
-            // compare deletion time and last update time to decide whether to re-add the group
-            match (deletion_time, source_last_update) {
-                (Some(deletion_time), Some(source_last_update)) => {
-                    // if the group was deleted after its last modification time in source,
-                    // do not re-add it, otherwise we can re-add the group
-                    if *deletion_time >= source_last_update {
-                        continue;
-                    }
-                }
-                (Some(_), None) => {
-                    // blank last update time in source - do not re-add the group
-                    continue;
-                }
-                (None, Some(_)) => {
-                    // blank deletion time is probably older than concrete update time - re-add the
-                    // group
-                }
-                (None, None) => {
-                    // both times are blank - do not re-add the group
-                    continue;
-                }
-            }
-        }
-
-        groups_to_add.insert(id);
-    }
+    // Handle groups that exist only in source. Those deleted in dest are added back for now.
+    let mut groups_to_add: HashSet<GroupId> = source_groups.difference(&dest_groups).copied().collect();
+    let deleted_in_dest: HashMap<GroupId, Option<NaiveDateTime>> = groups_to_add
+        .iter()
+        .filter_map(|id| Some((*id, *dest_db.deleted_objects.get(&id.uuid())?)))
+        .collect();
 
     // actually add groups from groups_to_add. Use a stack to ensure that parent groups are added as needed
     let mut add_stack = Vec::new();
@@ -223,10 +192,13 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
             dest_group.enable_searching = source.enable_searching;
             dest_group.last_top_visible_entry = source.last_top_visible_entry;
 
-            log.events.push(MergeEvent {
-                target: MergeEventTarget::Group(id),
-                event_type: MergeEventType::Created,
-            });
+            // a group deleted in dest is only logged once it is known to stay
+            if !deleted_in_dest.contains_key(&id) {
+                log.events.push(MergeEvent {
+                    target: MergeEventTarget::Group(id),
+                    event_type: MergeEventType::Created,
+                });
+            }
 
             // success - remove the current item from the stack (it was already removed from the set)
             add_stack.pop();
@@ -239,46 +211,17 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
         }
     }
 
-    // Handle groups that exist only in destination. These groups might need to be deleted.
-    let mut to_delete = Vec::new();
-    for &id in dest_groups.difference(&source_groups) {
-        #[allow(clippy::unwrap_used)] // id is guaranteed to exist
-        let dest = dest_db.group_mut(id).unwrap();
+    // Handle groups that exist only in destination. Those deleted in source might need to go.
+    let deleted_in_source: HashMap<GroupId, Option<NaiveDateTime>> = dest_groups
+        .difference(&source_groups)
+        .filter_map(|id| Some((*id, *source_db.deleted_objects.get(&id.uuid())?)))
+        .collect();
 
-        // was the group deleted in source?
-        if let Some(deletion_time) = source_db.deleted_objects.get(&id.uuid()) {
-            let dest_last_updated = get_last_update(dest.as_ref());
-            if let (Some(deletion_time), Some(dest_last_updated)) = (deletion_time, dest_last_updated) {
-                // if the group was deleted and then later modified in dest, do not delete it
-                if *deletion_time < dest_last_updated {
-                    continue;
-                }
-            }
-
-            // queue the deletion so that all subgroups will also emit a deletion event
-            to_delete.push(id);
-            dest_db.deleted_objects.insert(id.uuid(), *deletion_time);
-
-            log.events.push(MergeEvent {
-                target: MergeEventTarget::Group(id),
-                event_type: MergeEventType::Deleted,
-            });
-        }
-    }
-
-    // perform the entry merges now that all groups that need adding are added but the groups that
-    // need deleting still haven't been deleted, so that the entries can still be accessed and
-    // generate events
+    // perform the entry merges now that all groups that need adding are added, and the groups
+    // that might need deleting are still there
     merge_entries(dest_db, source_db, log)?;
 
-    // perform all group deletions
-    while let Some(id) = to_delete.pop() {
-        if let Some(group) = dest_db.group_mut(id) {
-            group.remove();
-        }
-    }
-
-    // re-compute the group set after additions and deletions
+    // re-compute the group set after additions
     let dest_groups = dest_db.groups.keys().cloned().collect::<HashSet<_>>();
 
     // Handle groups that exist in both source and destination.
@@ -399,7 +342,76 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
         group.move_to(parent_id)?;
     }
 
+    remove_deleted_groups(dest_db, &deleted_in_dest, &deleted_in_source, log);
+
     Ok(())
+}
+
+/// Take out the groups deleted on one side that are empty after the merge, unless they were
+/// changed after the deletion. A group goes after the groups in it, so a subtree deleted on one
+/// side goes as a whole when nothing in it is to stay.
+///
+/// `deleted_in_dest` are groups that were deleted in the destination and added back from the
+/// source, `deleted_in_source` are groups of the destination that were deleted in the source,
+/// each with the time of the deletion.
+fn remove_deleted_groups(
+    dest_db: &mut Database,
+    deleted_in_dest: &HashMap<GroupId, Option<NaiveDateTime>>,
+    deleted_in_source: &HashMap<GroupId, Option<NaiveDateTime>>,
+    log: &mut MergeLog,
+) {
+    let mut candidates: Vec<(GroupId, Option<NaiveDateTime>)> = deleted_in_dest
+        .iter()
+        .chain(deleted_in_source)
+        .filter(|(id, deletion_time)| {
+            dest_db.groups.get(id).is_some_and(|group| {
+                let update_time = group.times.last_modification.or(group.times.location_changed);
+                !updated_after_deletion(**deletion_time, update_time)
+            })
+        })
+        .map(|(id, deletion_time)| (*id, *deletion_time))
+        .collect();
+    candidates.sort_by_key(|(id, _)| id.uuid());
+
+    loop {
+        let candidates_before = candidates.len();
+        candidates.retain(|&(id, deletion_time)| {
+            let Some(group) = dest_db.groups.get(&id) else {
+                return false;
+            };
+            if !group.entries.is_empty() || !group.groups.is_empty() {
+                // not yet, or not at all if something in it stays
+                return true;
+            }
+
+            #[allow(clippy::unwrap_used)] // the group exists, checked above
+            dest_db.group_mut(id).unwrap().remove();
+
+            if deleted_in_source.contains_key(&id) {
+                dest_db.deleted_objects.insert(id.uuid(), deletion_time);
+                log.events.push(MergeEvent {
+                    target: MergeEventTarget::Group(id),
+                    event_type: MergeEventType::Deleted,
+                });
+            }
+            false
+        });
+        if candidates.len() == candidates_before {
+            break;
+        }
+    }
+
+    // the groups deleted in dest that stay were added back by this merge
+    let mut added_back: Vec<GroupId> = deleted_in_dest
+        .keys()
+        .filter(|id| dest_db.groups.contains_key(id))
+        .copied()
+        .collect();
+    added_back.sort_by_key(|id| id.uuid());
+    log.events.extend(added_back.into_iter().map(|id| MergeEvent {
+        target: MergeEventTarget::Group(id),
+        event_type: MergeEventType::Created,
+    }));
 }
 
 /// Attachment IDs belong to one database, so an entry taken from the source database has to
@@ -1171,7 +1183,9 @@ fn have_entry_contents_diverged(a: &Entry, b: &Entry) -> bool {
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod merge_tests {
-    use uuid::uuid;
+    use std::collections::BTreeMap;
+
+    use uuid::{uuid, Uuid};
 
     use super::{MergeEventTarget, MergeEventType, MergeLog, MetaField};
     use crate::db::{fields, CustomDataItem, CustomDataValue, EntryId, GroupId, History, Times};
@@ -3167,6 +3181,165 @@ mod merge_tests {
     /// `create_test_database`.
     fn later(secs: i64) -> chrono::NaiveDateTime {
         Times::now() + chrono::TimeDelta::seconds(secs)
+    }
+
+    /// Set the time of every deletion recorded in `db`.
+    fn set_deletion_times(db: &mut Database, time: chrono::NaiveDateTime) {
+        for deletion_time in db.deleted_objects.values_mut() {
+            *deletion_time = Some(time);
+        }
+    }
+
+    /// The parent of every entry and group in a database, to compare the outcome of merges.
+    fn layout(db: &Database) -> (BTreeMap<Uuid, Uuid>, BTreeMap<Uuid, Option<Uuid>>) {
+        let entries = db
+            .entries
+            .values()
+            .map(|e| (e.id.uuid(), e.parent.uuid()))
+            .collect();
+        let groups = db
+            .groups
+            .values()
+            .map(|g| (g.id.uuid(), g.parent.map(|p| p.uuid())))
+            .collect();
+        (entries, groups)
+    }
+
+    /// Merge `a` and `b` both ways, check that both merges end with the same entries and groups
+    /// in the same places, and that merging again changes nothing. Returns the merge into `a`.
+    fn merge_both_ways(a: &Database, b: &Database) -> Database {
+        let mut into_a = a.clone();
+        into_a.merge(b).unwrap();
+        let mut into_b = b.clone();
+        into_b.merge(a).unwrap();
+        assert_eq!(layout(&into_a), layout(&into_b));
+
+        let merged = into_a.clone();
+        let merge_result = into_a.merge(b).unwrap();
+        assert_eq!(merge_result.events.len(), 0, "{:?}", merge_result.events);
+        let merge_result = into_a.merge(&into_b).unwrap();
+        assert_eq!(merge_result.events.len(), 0, "{:?}", merge_result.events);
+        assert_eq!(layout(&into_a), layout(&merged));
+
+        merged
+    }
+
+    /// Test that a group deleted in one database is kept when the other database changed an
+    /// entry in one of its subgroups after the deletion, whichever way the merge goes.
+    #[test]
+    fn test_deleted_group_keeps_entry_changed_in_subgroup() {
+        let mut changed_db = create_test_database();
+        let mut deleted_db = changed_db.clone();
+
+        deleted_db
+            .group_mut(GROUP1_ID)
+            .unwrap()
+            .track_changes()
+            .remove()
+            .unwrap();
+        set_deletion_times(&mut deleted_db, later(10));
+
+        changed_db
+            .entry_mut(ENTRY2_ID)
+            .unwrap()
+            .edit_tracking(|e| e.set_unprotected(fields::TITLE, "changed after deletion"));
+        changed_db.entry_mut(ENTRY2_ID).unwrap().times.last_modification = Some(later(20));
+
+        // the deletion in the changed database
+        let mut merged = changed_db.clone();
+        let merge_result = merged.merge(&deleted_db).unwrap();
+        assert_eq!(merge_result.warnings.len(), 0);
+        assert_eq!(merge_result.events.len(), 0, "{:?}", merge_result.events);
+
+        // the change in the database it was deleted from
+        let mut merged = deleted_db.clone();
+        merged.merge(&changed_db).unwrap();
+        let entry = merged.entry(ENTRY2_ID).unwrap();
+        assert_eq!(entry.get(fields::TITLE), Some("changed after deletion"));
+        assert_eq!(entry.parent, SUBGROUP1_ID);
+        assert_eq!(merged.group(SUBGROUP1_ID).unwrap().parent, Some(GROUP1_ID));
+        for id in [ENTRY2_ID.uuid(), SUBGROUP1_ID.uuid(), GROUP1_ID.uuid()] {
+            assert!(!merged.deleted_objects.contains_key(&id));
+        }
+
+        merge_both_ways(&changed_db, &deleted_db);
+    }
+
+    /// Test that a group deleted in one database is kept when the other database moved an entry
+    /// into it after the deletion, while the group's empty subgroup still goes.
+    #[test]
+    fn test_deleted_group_keeps_entry_moved_into_it() {
+        let mut moved_db = create_test_database();
+        let mut deleted_db = moved_db.clone();
+
+        deleted_db
+            .group_mut(GROUP2_ID)
+            .unwrap()
+            .track_changes()
+            .remove()
+            .unwrap();
+        set_deletion_times(&mut deleted_db, later(10));
+
+        moved_db
+            .entry_mut(ENTRY1_ID)
+            .unwrap()
+            .track_changes()
+            .move_to(GROUP2_ID)
+            .unwrap();
+        moved_db.entry_mut(ENTRY1_ID).unwrap().times.location_changed = Some(later(20));
+
+        for merged in [
+            merge_both_ways(&moved_db, &deleted_db),
+            merge_both_ways(&deleted_db, &moved_db),
+        ] {
+            assert_eq!(merged.entry(ENTRY1_ID).unwrap().parent, GROUP2_ID);
+            assert_eq!(merged.group(GROUP2_ID).unwrap().parent, Some(ROOT_GROUP_ID));
+            assert!(merged.group(SUBGROUP2_ID).is_none());
+            assert!(merged.deleted_objects.contains_key(&SUBGROUP2_ID.uuid()));
+            assert!(!merged.deleted_objects.contains_key(&GROUP2_ID.uuid()));
+        }
+
+        let mut merged = moved_db.clone();
+        let merge_result = merged.merge(&deleted_db).unwrap();
+        assert_eq!(merge_result.warnings.len(), 0);
+        assert_eq!(merge_result.events.len(), 1); // delete subgroup
+
+        let mut merged = deleted_db.clone();
+        let merge_result = merged.merge(&moved_db).unwrap();
+        assert_eq!(merge_result.warnings.len(), 0);
+        // recreate group, move entry, drop the group's deletion record
+        assert_eq!(merge_result.events.len(), 3, "{:?}", merge_result.events);
+    }
+
+    /// Test that a group deleted in one database is kept when the other database added an entry
+    /// to it before the deletion, without the deleting database seeing that entry.
+    #[test]
+    fn test_deleted_group_keeps_entry_added_concurrently() {
+        let mut added_db = create_test_database();
+        let mut deleted_db = added_db.clone();
+
+        let new_entry_id = added_db
+            .group_mut(GROUP2_ID)
+            .unwrap()
+            .add_entry()
+            .edit(|e| e.set_unprotected(fields::TITLE, "added concurrently"))
+            .id();
+
+        deleted_db
+            .group_mut(GROUP2_ID)
+            .unwrap()
+            .track_changes()
+            .remove()
+            .unwrap();
+        set_deletion_times(&mut deleted_db, later(10));
+
+        for merged in [
+            merge_both_ways(&added_db, &deleted_db),
+            merge_both_ways(&deleted_db, &added_db),
+        ] {
+            assert_eq!(merged.entry(new_entry_id).unwrap().parent, GROUP2_ID);
+            assert!(merged.group(SUBGROUP2_ID).is_none());
+        }
     }
 
     /// Test that the destination's version of an entry is kept in the history when a newer
