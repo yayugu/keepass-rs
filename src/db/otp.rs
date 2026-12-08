@@ -8,7 +8,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::db::Entry;
 
 const DEFAULT_PERIOD: u64 = 30;
-const DEFAULT_DIGITS: u32 = 8;
+/// Key Uri Format: `digits` is optional and defaults to 6 (as in Google Authenticator and KeePassXC).
+const DEFAULT_DIGITS: u32 = 6;
 
 /// Choices of hash algorithm for TOTP
 #[derive(Debug, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -28,7 +29,7 @@ impl std::str::FromStr for TOTPAlgorithm {
     type Err = TOTPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+        match s.to_ascii_uppercase().as_str() {
             "SHA1" => Ok(TOTPAlgorithm::Sha1),
             "SHA256" => Ok(TOTPAlgorithm::Sha256),
             "SHA512" => Ok(TOTPAlgorithm::Sha512),
@@ -151,6 +152,12 @@ impl std::str::FromStr for TOTP {
         }
 
         let secret = secret.ok_or(TOTPError::MissingField("secret"))?;
+        // Base32 is case-insensitive; providers also hand out lowercase or space-grouped secrets.
+        let secret: String = secret
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
 
         let secret =
             base32::decode(base32::Alphabet::Rfc4648 { padding: true }, &secret).ok_or(TOTPError::Base32)?;
@@ -289,6 +296,31 @@ mod kdbx4_otp_tests {
         };
 
         assert_eq!(totp.value_at(1234).code, "806863")
+    }
+
+    #[test]
+    fn totp_defaults_to_six_digits() -> Result<(), TOTPError> {
+        // Most providers omit `digits`; the Key Uri Format default is 6, not 8.
+        let otp = "otpauth://totp/GitHub:alex?secret=JBSWY3DPEHPK3PXP&issuer=GitHub".parse::<TOTP>()?;
+        assert_eq!(otp.digits, 6);
+        assert_eq!(otp.period, 30);
+        assert_eq!(otp.algorithm, TOTPAlgorithm::Sha1);
+        assert_eq!(otp.value_at(1234).code, "806863");
+
+        Ok(())
+    }
+
+    #[test]
+    fn totp_lenient_secret_and_algorithm_case() -> Result<(), TOTPError> {
+        let otp = "otpauth://totp/X:a?secret=jbsw%20y3dp%20ehpk%203pxp&algorithm=sha1".parse::<TOTP>()?;
+        assert_eq!(otp.get_secret(), "JBSWY3DPEHPK3PXP");
+        assert_eq!(otp.algorithm, TOTPAlgorithm::Sha1);
+        assert_eq!(otp.value_at(1234).code, "806863");
+
+        let otp = "otpauth://totp/X:a?secret=GEZDGNBVGY&algorithm=Sha512".parse::<TOTP>()?;
+        assert_eq!(otp.algorithm, TOTPAlgorithm::Sha512);
+
+        Ok(())
     }
 
     #[test]
