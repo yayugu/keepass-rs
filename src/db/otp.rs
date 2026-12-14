@@ -8,7 +8,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::db::Entry;
 
 const DEFAULT_PERIOD: u64 = 30;
-const DEFAULT_DIGITS: u32 = 8;
+/// Key Uri Format: `digits` is optional and defaults to 6 (as in Google Authenticator and KeePassXC).
+const DEFAULT_DIGITS: u32 = 6;
 
 /// Choices of hash algorithm for TOTP
 #[derive(Debug, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -311,6 +312,21 @@ mod kdbx4_otp_tests {
 
         let otp = "otpauth://totp/X:a?secret=GEZDGNBVGY&algorithm=Sha512".parse::<TOTP>()?;
         assert_eq!(otp.algorithm, TOTPAlgorithm::Sha512);
+
+        Ok(())
+    }
+
+    #[test]
+    fn totp_defaults_to_six_digits() -> Result<(), TOTPError> {
+        let otp = "otpauth://totp/GitHub:alex?secret=JBSWY3DPEHPK3PXP&issuer=GitHub".parse::<TOTP>()?;
+        assert_eq!(otp.digits, 6);
+        assert_eq!(otp.period, 30);
+        assert_eq!(otp.algorithm, TOTPAlgorithm::Sha1);
+        assert_eq!(otp.value_at(1234).code, "806863");
+
+        let explicit_eight = "otpauth://totp/GitHub:alex?secret=JBSWY3DPEHPK3PXP&digits=8".parse::<TOTP>()?;
+        assert_eq!(explicit_eight.digits, 8);
+        assert_eq!(explicit_eight.value_at(1234).code.len(), 8);
 
         Ok(())
     }
